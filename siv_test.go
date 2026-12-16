@@ -480,6 +480,173 @@ func TestNonceSize(t *testing.T) {
 	}
 }
 
+func mustPanic(t *testing.T, name string, fn func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Errorf("%s: expected panic", name)
+		}
+	}()
+	fn()
+}
+
+func TestInPlaceSealOpen(t *testing.T) {
+	siv, _ := New(make([]byte, 32))
+	ad := []byte("associated data")
+
+	for _, prefix := range []string{"", "prefix"} {
+		for _, n := range []int{0, 1, 15, 16, 17, 32, 33, 256} {
+			pt := bytes.Repeat([]byte("P"), n)
+			want := siv.Seal([]byte(prefix), nil, pt, ad)
+
+			buf := make([]byte, 0, len(want))
+			buf = append(append(buf, prefix...), pt...)
+			ct := siv.Seal(buf[:len(prefix)], nil, buf[len(prefix):], ad)
+			if !bytes.Equal(ct, want) {
+				t.Fatalf("prefix=%q len=%d: Seal mismatch\ngot:  %x\nwant: %x", prefix, n, ct, want)
+			}
+
+			got, err := siv.Open(ct[:len(prefix)], nil, ct[len(prefix):], ad)
+			if err != nil {
+				t.Fatalf("prefix=%q len=%d: Open failed: %v", prefix, n, err)
+			}
+			if !bytes.Equal(got, append([]byte(prefix), pt...)) {
+				t.Fatalf("prefix=%q len=%d: Open mismatch: %x", prefix, n, got)
+			}
+		}
+	}
+}
+
+func TestInvalidBufferOverlapPanics(t *testing.T) {
+	siv, _ := New(make([]byte, 32))
+	pt := []byte("plaintext")
+	ct := siv.Seal(nil, nil, pt, nil)
+	buf := make([]byte, 64)
+
+	mustPanic(t, "Seal output starts on the last plaintext byte", func() {
+		siv.Seal(buf[19:19], nil, buf[:20], nil)
+	})
+	mustPanic(t, "Seal plaintext is right after the tag", func() {
+		siv.Seal(buf[:0], nil, buf[TagSize:], nil)
+	})
+	mustPanic(t, "Seal output overlaps the additional data", func() {
+		siv.Seal(buf[:0], nil, pt, buf[:1])
+	})
+	mustPanic(t, "Seal output overlaps the second item", func() {
+		siv.SealWithAssociatedDataList(buf[:0], [][]byte{nil, buf[:1]}, pt)
+	})
+	mustPanic(t, "Open output only overlaps the tag", func() {
+		_, _ = siv.Open(buf[1:1], nil, buf[:TagSize+1], nil)
+	})
+	mustPanic(t, "Open output is right after the tag", func() {
+		_, _ = siv.Open(buf[TagSize:TagSize], nil, buf, nil)
+	})
+	mustPanic(t, "Open output overlaps the additional data", func() {
+		_, _ = siv.Open(buf[:0], nil, ct, buf[:1])
+	})
+	mustPanic(t, "Open output overlaps the second item", func() {
+		_, _ = siv.OpenWithAssociatedDataList(buf[:0], [][]byte{nil, buf[:1]}, ct)
+	})
+}
+
+func TestNonceOverlapsDst(t *testing.T) {
+	siv, _ := New(make([]byte, 32))
+	nonce := []byte("0123456789abcdef")
+	ad := []byte("associated data")
+
+	for _, n := range []int{1, 16, 17, 64} {
+		pt := bytes.Repeat([]byte("P"), n)
+		want := siv.Seal(nil, nonce, pt, ad)
+		buf := make([]byte, 128)
+
+		copy(buf, nonce)
+		if ct := siv.Seal(buf[:0], buf[:len(nonce)], pt, ad); !bytes.Equal(ct, want) {
+			t.Errorf("len=%d: Seal over the nonce mismatch\ngot:  %x\nwant: %x", n, ct, want)
+		}
+
+		copy(buf, pt)
+		copy(buf[n:], nonce)
+		if ct := siv.Seal(buf[:0], buf[n:n+len(nonce)], buf[:n], ad); !bytes.Equal(ct, want) {
+			t.Errorf("len=%d: in-place Seal with the nonce after the plaintext mismatch\ngot:  %x\nwant: %x", n, ct, want)
+		}
+
+		copy(buf, nonce)
+		if got, err := siv.Open(buf[:0], buf[:len(nonce)], want, ad); err != nil || !bytes.Equal(got, pt) {
+			t.Errorf("len=%d: Open over the nonce failed: %x, %v", n, got, err)
+		}
+	}
+}
+
+func TestOpenClearsOutputOnFailure(t *testing.T) {
+	siv, _ := New(make([]byte, 32))
+
+	for _, n := range []int{1, 300} {
+		ct := siv.Seal(nil, nil, bytes.Repeat([]byte("P"), n), nil)
+		ct[8] ^= 0x80 // This tag bit isn't used for encryption, so the plaintext is still decrypted correctly
+
+		dst := make([]byte, n)
+		if got, err := siv.Open(dst[:0], nil, ct, nil); got != nil || err != ErrOpen {
+			t.Errorf("len=%d: expected ErrOpen and no output, got %x, %v", n, got, err)
+		}
+		if !bytes.Equal(dst, make([]byte, n)) {
+			t.Errorf("len=%d: unauthenticated plaintext left in dst: %q", n, dst)
+		}
+	}
+}
+
+func TestMaxAssociatedDataLimit(t *testing.T) {
+	siv, _ := New(make([]byte, 32))
+	tooMany := make([][]byte, 127)
+
+	ct := siv.SealWithAssociatedDataList(nil, tooMany[:126], nil)
+	if _, err := siv.OpenWithAssociatedDataList(nil, tooMany[:126], ct); err != nil {
+		t.Errorf("Open with 126 items failed: %v", err)
+	}
+
+	mustPanic(t, "Seal with 127 items", func() {
+		siv.SealWithAssociatedDataList(nil, tooMany, nil)
+	})
+	if _, err := siv.OpenWithAssociatedDataList(nil, tooMany, ct); err != ErrTooManyAssociatedData {
+		t.Errorf("expected ErrTooManyAssociatedData, got %v", err)
+	}
+}
+
+func TestNonceAndAdditionalDataEncoding(t *testing.T) {
+	siv, _ := New(make([]byte, 32))
+	pt := []byte("hello world")
+	nonce, ad, empty := []byte("n"), []byte("a"), []byte{}
+
+	for _, tc := range []struct {
+		nonce, ad []byte
+		items     [][]byte
+	}{
+		{nil, nil, nil},
+		{empty, empty, nil},
+		{nil, ad, [][]byte{ad}},
+		{empty, ad, [][]byte{ad}},
+		{nonce, nil, [][]byte{nil, nonce}},
+		{nonce, empty, [][]byte{nil, nonce}},
+		{nonce, ad, [][]byte{ad, nonce}},
+	} {
+		want := siv.SealWithAssociatedDataList(nil, tc.items, pt)
+		if ct := siv.Seal(nil, tc.nonce, pt, tc.ad); !bytes.Equal(ct, want) {
+			t.Errorf("Seal(nonce=%#v, ad=%#v) doesn't match the items %q", tc.nonce, tc.ad, tc.items)
+		}
+		if got, err := siv.Open(nil, tc.nonce, want, tc.ad); err != nil || !bytes.Equal(got, pt) {
+			t.Errorf("Open(nonce=%#v, ad=%#v) doesn't match the items %q: %v", tc.nonce, tc.ad, tc.items, err)
+		}
+	}
+
+	nonceOnly := siv.Seal(nil, nonce, pt, nil)
+	if _, err := siv.Open(nil, nil, nonceOnly, nonce); err != ErrOpen {
+		t.Errorf("a nonce alone was mistaken for additional data alone: %v", err)
+	}
+	emptyItem := siv.SealWithAssociatedDataList(nil, [][]byte{empty}, pt)
+	if _, err := siv.Open(nil, nil, emptyItem, nil); err != ErrOpen {
+		t.Errorf("an empty item was ignored: %v", err)
+	}
+}
+
 func BenchmarkSeal(b *testing.B) {
 	key := make([]byte, 32)
 	siv, _ := New(key)

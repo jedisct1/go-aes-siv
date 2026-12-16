@@ -62,12 +62,14 @@ unwrappedKey, err := siv.Open(nil, nil, wrappedKey, []byte("wrapped-key-v1"))
 
 Why use AES-SIV instead of AES-KW?
 
-- Faster: AES-KW iterates 6×n times over the data. AES-SIV makes two passes regardless of size.
+- Faster: AES-KW makes six passes over the data. AES-SIV only makes two.
 - Arbitrary sizes: AES-KW requires the wrapped key to be a multiple of 8 bytes. AES-SIV handles any size.
 - Associated data: AES-SIV can bind the wrapped key to a context (key ID, version, purpose). AES-KW cannot.
 - Same security: Both provide authenticated encryption. AES-SIV's determinism is fine for key wrapping since keys should never repeat.
 
-For a 256-bit key, AES-KW performs 48 AES operations. AES-SIV performs around 6 (two CMAC + two CTR blocks), making it roughly 8× faster.
+To wrap a 256-bit key, AES-KW needs 24 AES operations.
+AES-SIV only needs 6 with a short context like the one above: 4 to compute the tag, and 2 to encrypt the key.
+That's 4 times less work.
 
 ### Key Derivation
 
@@ -98,7 +100,7 @@ ciphertext := siv.Seal(nil, nonce, plaintext, additionalData)
 decrypted, err := siv.Open(nil, nonce, ciphertext, additionalData)
 ```
 
-The nonce is simply appended to the associated data internally.
+The nonce is authenticated as a separate component after the additional data, even when the additional data is empty.
 
 ### Multiple Associated Data
 
@@ -128,6 +130,10 @@ func (s *AESSIV) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, er
 ```
 
 Encrypt and decrypt with optional nonce and single associated data.
+Empty slices are the same as `nil`.
+
+To encrypt or decrypt in place, use `plaintext[:0]` or `ciphertext[:0]` as `dst`.
+These functions panic if the output overlaps the input in any other way, or if it overlaps the additional data.
 
 ```go
 func (s *AESSIV) SealWithAssociatedDataList(dst []byte, ad [][]byte, plaintext []byte) []byte
@@ -135,6 +141,7 @@ func (s *AESSIV) OpenWithAssociatedDataList(dst []byte, ad [][]byte, ciphertext 
 ```
 
 Encrypt and decrypt with multiple associated data inputs (RFC 5297 style).
+Every input counts, even the empty ones.
 
 ### Constants
 
@@ -143,4 +150,6 @@ const TagSize = 16     // Authentication tag size in bytes
 const KeySize256 = 32  // Key size for AES-128-SIV
 const KeySize384 = 48  // Key size for AES-192-SIV
 const KeySize512 = 64  // Key size for AES-256-SIV
+
+const MaxAssociatedData = 126  // Maximum number of associated data inputs
 ```

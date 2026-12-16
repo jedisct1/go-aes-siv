@@ -8,11 +8,15 @@ import (
 	"crypto/cipher"
 	"crypto/subtle"
 	"errors"
+	"unsafe"
 )
 
 const (
 	// TagSize is the size of the authentication tag (SIV) in bytes.
 	TagSize = blockSize
+
+	// MaxAssociatedData is the maximum number of associated data items allowed by RFC 5297.
+	MaxAssociatedData = 126
 
 	// KeySize256 is the key size for AES-SIV with AES-128 (256 bits total).
 	KeySize256 = 32
@@ -33,6 +37,9 @@ var (
 
 	// ErrCiphertextTooShort is returned when the ciphertext is shorter than the tag.
 	ErrCiphertextTooShort = errors.New("aessiv: ciphertext too short")
+
+	// ErrTooManyAssociatedData is returned when there are more than MaxAssociatedData items.
+	ErrTooManyAssociatedData = errors.New("aessiv: too many associated data items (max 126)")
 )
 
 // AESSIV implements the AES-SIV AEAD construction.
@@ -70,22 +77,21 @@ func New(key []byte) (*AESSIV, error) {
 	}, nil
 }
 
-// s2v implements the S2V algorithm from RFC 5297.
-// It computes a pseudo-random function over the associated data and plaintext.
-// The plaintext is always treated as the final string Sn.
-func (s *AESSIV) s2v(associatedData [][]byte, plaintext []byte) [blockSize]byte {
-	// D = AES-CMAC(K, <zero>)
+// s2vStart runs the S2V algorithm from RFC 5297 on everything but the plaintext.
+func (s *AESSIV) s2vStart(associatedData [][]byte) [blockSize]byte {
 	var zero [blockSize]byte
 	D := s.cmac.MAC(zero[:])
 
-	// Process each associated data element
 	for _, ad := range associatedData {
 		D = dbl(D)
 		adMAC := s.cmac.MAC(ad)
 		xorBlock(&D, &adMAC)
 	}
+	return D
+}
 
-	// Process the final string (plaintext)
+// s2vFinish adds the plaintext to the result of s2vStart, and returns the tag.
+func (s *AESSIV) s2vFinish(D [blockSize]byte, plaintext []byte) [blockSize]byte {
 	if len(plaintext) >= blockSize {
 		// T = Sn xorend D
 		T := make([]byte, len(plaintext))
@@ -103,95 +109,125 @@ func (s *AESSIV) s2v(associatedData [][]byte, plaintext []byte) [blockSize]byte 
 	return s.cmac.MAC(T[:])
 }
 
-// Seal encrypts and authenticates plaintext with the given nonce and additional data.
-// The nonce can be nil for deterministic encryption, or provided as part of additionalData.
-// Returns the ciphertext with the authentication tag prepended.
+// xorKeyStream encrypts or decrypts src into dst, using the tag as the starting counter.
+func (s *AESSIV) xorKeyStream(dst, src []byte, tag [blockSize]byte) {
+	if len(src) == 0 {
+		return
+	}
+	if anyOverlap(dst, src) {
+		copy(dst, src)
+		src = dst
+	}
+	// RFC 5297 clears these two bits so that the counter can be incremented with regular 32-bit or 64-bit additions.
+	tag[8] &= 0x7F
+	tag[12] &= 0x7F
+	cipher.NewCTR(s.ctr, tag[:]).XORKeyStream(dst, src)
+}
+
+// associatedDataForAEAD returns the list of items to authenticate for Seal and Open.
+// Empty additional data is kept when there is a nonce, so that a nonce alone can't be mistaken for additional data alone.
+func associatedDataForAEAD(nonce, additionalData []byte) [][]byte {
+	if len(nonce) > 0 {
+		return [][]byte{additionalData, nonce}
+	}
+	if len(additionalData) > 0 {
+		return [][]byte{additionalData}
+	}
+	return nil
+}
+
+// Seal encrypts plaintext, and appends the authentication tag and the ciphertext to dst.
+//
+// The nonce and the additional data are optional, and empty slices are the same as nil.
+// With a nonce, the result is the same as SealWithAssociatedDataList with the additional data and the nonce, in that order.
+//
+// To encrypt in place, use plaintext[:0] as dst.
+// Seal panics if the output overlaps the plaintext in any other way, or if it overlaps the additional data.
 func (s *AESSIV) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
-	// Build the associated data list
-	var ad [][]byte
-	if additionalData != nil {
-		ad = append(ad, additionalData)
-	}
-	if nonce != nil {
-		ad = append(ad, nonce)
-	}
-
-	return s.seal(dst, ad, plaintext)
+	return s.seal(dst, associatedDataForAEAD(nonce, additionalData), plaintext, additionalData)
 }
 
-// SealWithAssociatedDataList encrypts plaintext with multiple associated data items.
-// This follows the RFC 5297 interface more closely.
+// SealWithAssociatedDataList is like Seal, but accepts any number of associated data items, up to MaxAssociatedData.
+// It panics if there are more, or if the output overlaps any of them, including a nonce.
+//
+// Every item counts, even the empty ones.
+// If you use a nonce, it should be the last item.
 func (s *AESSIV) SealWithAssociatedDataList(dst []byte, associatedData [][]byte, plaintext []byte) []byte {
-	return s.seal(dst, associatedData, plaintext)
+	if len(associatedData) > MaxAssociatedData {
+		panic(ErrTooManyAssociatedData.Error())
+	}
+	return s.seal(dst, associatedData, plaintext, associatedData...)
 }
 
-func (s *AESSIV) seal(dst []byte, associatedData [][]byte, plaintext []byte) []byte {
-	// Compute the SIV
-	v := s.s2v(associatedData, plaintext)
-
-	// Prepare output buffer
+// seal panics if the output overlaps any of the noOverlap slices.
+// The nonce isn't one of them, because cipher.AEAD lets callers overwrite it.
+func (s *AESSIV) seal(dst []byte, associatedData [][]byte, plaintext []byte, noOverlap ...[]byte) []byte {
 	ret, out := sliceForAppend(dst, TagSize+len(plaintext))
-	copy(out, v[:])
+	checkOverlap(out, plaintext, noOverlap)
 
-	if len(plaintext) > 0 {
-		// Clear bits 31 and 63 for CTR mode
-		v[8] &= 0x7F
-		v[12] &= 0x7F
-		cipher.NewCTR(s.ctr, v[:]).XORKeyStream(out[TagSize:], plaintext)
-	}
+	tag := s.s2vFinish(s.s2vStart(associatedData), plaintext)
+	s.xorKeyStream(out[TagSize:], plaintext, tag)
+	copy(out, tag[:]) // Must come last, because this overwrites the plaintext when encrypting in place
 
 	return ret
 }
 
-// Open decrypts and authenticates ciphertext with the given nonce and additional data.
-// Returns the plaintext or an error if authentication fails.
+// Open decrypts and authenticates ciphertext, and appends the plaintext to dst.
+// The nonce and the additional data must be the ones that were given to Seal.
+//
+// To decrypt in place, use ciphertext[:0] as dst.
+// Open panics if the output overlaps the ciphertext in any other way, or if it overlaps the additional data.
 func (s *AESSIV) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
-	// Build the associated data list
-	var ad [][]byte
-	if additionalData != nil {
-		ad = append(ad, additionalData)
-	}
-	if nonce != nil {
-		ad = append(ad, nonce)
-	}
-
-	return s.open(dst, ad, ciphertext)
+	return s.open(dst, associatedDataForAEAD(nonce, additionalData), ciphertext, additionalData)
 }
 
-// OpenWithAssociatedDataList decrypts ciphertext with multiple associated data items.
+// OpenWithAssociatedDataList is like Open, but for ciphertexts made with SealWithAssociatedDataList.
+// It returns ErrTooManyAssociatedData if there are more than MaxAssociatedData items, and panics if the output overlaps any of them.
 func (s *AESSIV) OpenWithAssociatedDataList(dst []byte, associatedData [][]byte, ciphertext []byte) ([]byte, error) {
-	return s.open(dst, associatedData, ciphertext)
+	if len(associatedData) > MaxAssociatedData {
+		return nil, ErrTooManyAssociatedData
+	}
+	return s.open(dst, associatedData, ciphertext, associatedData...)
 }
 
-func (s *AESSIV) open(dst []byte, associatedData [][]byte, ciphertext []byte) ([]byte, error) {
+// open has the same overlap rules as seal.
+func (s *AESSIV) open(dst []byte, associatedData [][]byte, ciphertext []byte, noOverlap ...[]byte) ([]byte, error) {
 	if len(ciphertext) < TagSize {
 		return nil, ErrCiphertextTooShort
 	}
 
-	// Extract tag and encrypted data
-	var v [blockSize]byte
-	copy(v[:], ciphertext[:TagSize])
-	encrypted := ciphertext[TagSize:]
+	ret, plaintext := sliceForAppend(dst, len(ciphertext)-TagSize)
+	checkOverlap(plaintext, ciphertext, noOverlap)
 
-	// Prepare output buffer
-	ret, plaintext := sliceForAppend(dst, len(encrypted))
+	state := s.s2vStart(associatedData) // Must come first, because decrypting can overwrite the nonce
+	tag := [blockSize]byte(ciphertext[:TagSize])
+	s.xorKeyStream(plaintext, ciphertext[TagSize:], tag)
+	expectedTag := s.s2vFinish(state, plaintext)
 
-	if len(encrypted) > 0 {
-		q := v
-		q[8] &= 0x7F
-		q[12] &= 0x7F
-		cipher.NewCTR(s.ctr, q[:]).XORKeyStream(plaintext, encrypted)
-	}
-
-	// Verify the tag
-	computedV := s.s2v(associatedData, plaintext)
-
-	if subtle.ConstantTimeCompare(v[:], computedV[:]) != 1 {
+	if subtle.ConstantTimeCompare(tag[:], expectedTag[:]) != 1 {
 		clear(plaintext)
 		return nil, ErrOpen
 	}
 
 	return ret, nil
+}
+
+// checkOverlap panics if the output overlaps the input or any of the other slices.
+// The output and the input can still start at the same place, for in-place use.
+func checkOverlap(out, input []byte, others [][]byte) {
+	invalid := anyOverlap(out, input) && &out[0] != &input[0]
+	for _, other := range others {
+		invalid = invalid || anyOverlap(out, other)
+	}
+	if invalid {
+		panic("aessiv: invalid buffer overlap")
+	}
+}
+
+func anyOverlap(x, y []byte) bool {
+	return len(x) > 0 && len(y) > 0 &&
+		uintptr(unsafe.Pointer(&x[0])) <= uintptr(unsafe.Pointer(&y[len(y)-1])) &&
+		uintptr(unsafe.Pointer(&y[0])) <= uintptr(unsafe.Pointer(&x[len(x)-1]))
 }
 
 // sliceForAppend extends the input slice to accommodate n more bytes.
@@ -207,8 +243,8 @@ func sliceForAppend(in []byte, n int) (head, tail []byte) {
 	return
 }
 
-// NonceSize returns 0 as AES-SIV can work without a nonce.
-// When using a nonce, it should be passed as part of additional data.
+// NonceSize returns 0, because the nonce is optional.
+// Seal and Open accept nonces of any size.
 func (s *AESSIV) NonceSize() int {
 	return 0
 }
